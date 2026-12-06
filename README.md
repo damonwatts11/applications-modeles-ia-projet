@@ -1,27 +1,27 @@
 # Projet Usine 4.0
 
-Inspection industrielle par apprentissage automatique, pour le module **Applications et Modèles en IA**
-(ING3 option IA, CY Tech). Le projet se découpe en quatre **briques** indépendantes, chacune un notebook
-[marimo](https://marimo.io) (un simple fichier `.py`) dans `projet/` :
+Application au deep learning, ING3 option IA, CY Tech. Le sujet est dans [`projet/SUJET.md`](projet/SUJET.md).
 
-| Brique | Fichier | Question métier | Données |
-|---|---|---|---|
-| 1 — Classification | `projet/brique1_classification.py` | Quel type de défaut sur cette tôle ? | NEU-DET (6 classes) |
-| 2 — Localisation | `projet/brique2_localisation.py` | Où sont les défauts (boîtes englobantes) ? | NEU-DET + annotations `.xml` |
-| 3 — Anomalies | `projet/brique3_anomalies.py` | La pompe fonctionne-t-elle normalement ? | SKAB (capteurs) |
-| 4 — Défauts rares | `projet/brique4_defauts_rares.py` | Repérer un défaut vu très rarement | NEU-DET (déséquilibré) |
+L'étude porte sur deux besoins d'une aciérie :
 
-Chaque brique suit la même trame : (1) la question et les données, (2) une baseline classique,
-(3) l'approche par deep learning, (4) résultats et analyse, (5) fiche de décision. Partez de
-`projet/brique_modele.py` pour en créer de nouvelles.
+1. **Inspection des tôles** (NEU-DET) : reconnaître le type d'un défaut de surface et le localiser, y compris
+   pour un type de défaut rare (15 images d'entraînement).
+2. **Maintenance des pompes** (SKAB) : détecter les anomalies de fonctionnement à partir des capteurs, assez tôt
+   pour intervenir.
+
+## Membres du groupe
+
+| Membre | Dossier des TD |
+|---|---|
+| Alexandre Huet | `alexandre_huet/` |
+| À compléter | `prenom_nom/` |
 
 ## Installation
 
-L'environnement est géré par **[uv](https://docs.astral.sh/uv/)**, qui installe aussi la bonne version de
-Python. Une seule fois :
+L'environnement est géré par [uv](https://docs.astral.sh/uv/), qui installe aussi la bonne version de Python.
 
 ```bash
-# Installer uv (Windows, PowerShell) :
+# Installer uv (Windows, PowerShell), puis fermer et rouvrir le terminal :
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 
 git clone https://github.com/damonwatts11/applications-modeles-ia-projet
@@ -29,41 +29,36 @@ cd applications-modeles-ia-projet
 uv sync
 ```
 
-`uv sync` crée `.venv/` avec les versions exactes de `uv.lock` (PyTorch en version CPU, suffisante ici).
+Données :
 
-## Lancer une brique
+- **NEU-DET** : à télécharger sur Kaggle (images et annotations `.xml`) et à placer dans `donnees/NEU/`.
+- **SKAB** : téléchargé automatiquement au premier lancement (`tp.charger_skab()`).
+
+## Lancer le pipeline
+
+À compléter : la commande unique qui relance tout, des données jusqu'aux résultats sur le test, et sa durée
+mesurée sur une machine de l'école (moins de 15 minutes à partir des poids sauvegardés).
 
 ```bash
-uv run marimo edit projet/brique1_classification.py
+uv run python projet/lancer.py
 ```
 
-Le notebook s'ouvre dans le navigateur ; vos modifications sont enregistrées dans le `.py`. Les fonctions
-fournies (chargement des données, affichage, cache, YOLO/SAM…) sont dans `outils/tp_utils.py` et accessibles
-par `tp.` dans chaque brique.
+## Où sont les résultats
 
-## Données
+À compléter : poids des modèles retenus dans `projet/modeles/`, résultats dans `sorties/`, rapport dans
+`projet/rapport.pdf`.
 
-| Données | Briques | Comment les obtenir |
-|---|---|---|
-| **NEU-DET** (défauts de surface d'acier) | 1, 2, 4 | Chercher « NEU-DET » sur Kaggle (compte gratuit) : prendre une version avec les images **et** les annotations `.xml`, décompresser le tout dans `donnees/NEU/` |
-| **SKAB** (capteurs d'une pompe) | 3 | Téléchargé automatiquement au premier appel |
-
-Les dossiers `donnees/`, `cache/`, `sorties/` et les poids téléchargés dans `modeles/` ne sont pas versionnés
-(voir `.gitignore`).
-
-## Rendu
-
-Un notebook marimo ne stocke pas ses résultats (figures, tableaux) : marimo en enregistre une copie HTML dans
-`projet/__marimo__/` (p. ex. `projet/__marimo__/brique1_classification.html`). **Ajoutez ces `.html` à vos
-commits** — ce sont eux qui montrent ce que vous avez obtenu. Faites des commits réguliers : l'historique Git
-fait partie de l'évaluation.
-
-## Organisation
+## Organisation du dépôt
 
 ```
-projet/                 les quatre briques (+ brique_modele.py, le gabarit)
-outils/tp_utils.py      code fourni : chargement des données, affichage, cache, modèles (ne pas modifier)
-modeles/                poids fournis et téléchargés
-donnees/ cache/ sorties/   non versionnés
-pyproject.toml, uv.lock, .python-version   environnement reproductible (uv)
+README.md          ce fichier
+projet/            le code du pipeline et rapport.pdf
+prenom_nom/        les TD d'un membre (.py complétés et __marimo__/*.html)
+outils/, cours/, corrige/, tp*.py, pyproject.toml, uv.lock   viennent du dépôt du cours (non modifiés)
 ```
+
+Le dépôt est relié au dépôt du cours par le remote `prof` : `git pull prof main` récupère ses mises à jour.
+
+## Usage des outils d'IA
+
+À compléter avant le rendu (exigé par le sujet).
