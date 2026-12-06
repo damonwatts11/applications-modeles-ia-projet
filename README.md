@@ -14,7 +14,7 @@ L'étude porte sur deux besoins d'une aciérie :
 | Membre | Dossier des TD |
 |---|---|
 | Alexandre Huet | `alexandre_huet/` |
-| À compléter | `prenom_nom/` |
+| Daniel Mon Watts | `daniel_mon_watts/` |
 
 ## Installation
 
