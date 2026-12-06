@@ -7,14 +7,26 @@ type, un seuil de confiance issu des coûts de config.py, et une seule mesure su
 #lit les fichiers d'annotations .xml
 import xml.etree.ElementTree as ET
 
+#garde en mémoire le résultat d'une fonction, pour ne pas le recalculer à chaque appel
+from functools import lru_cache
+
 #gère les chemins de fichiers
 from pathlib import Path
+
+#redimensionnement rapide des images (OpenCV)
+import cv2
 
 #calculs rapides sur des tableaux de nombres
 import numpy as np
 
 #tableaux de données (lignes et colonnes, comme un tableur)
 import pandas as pd
+
+#ouverture des images
+from PIL import Image
+
+#descripteurs de texture : HOG (directions des contours) et LBP (motifs de texture)
+from skimage.feature import hog, local_binary_pattern
 
 #regroupement k-means, pour trouver les formes typiques des boîtes
 from sklearn.cluster import KMeans
@@ -148,6 +160,68 @@ def couverture_formes(boites: pd.DataFrame, formes: np.ndarray) -> dict:
     #IoU >= 0.5 : le seuil habituel pour dire qu'une boîte est trouvée
     return {"iou_moyenne": round(float(meilleure.mean()), 3),
             "boites_bien_couvertes_%": round(float((meilleure >= 0.5).mean() * 100), 1)}
+
+
+#Étape 3 : l'empreinte de chaque fenêtre (HOG + LBP)
+
+#chaque morceau d'image est ramené à ce carré avant le HOG, pour que toutes les empreintes aient la même longueur
+TAILLE_HOG = 64
+
+#LBP à deux échelles : (voisins, rayon). 8 voisins à 1 pixel pour le grain fin, 16 voisins à 2 pixels pour le grain plus large
+ECHELLES_LBP = ((8, 1), (16, 2))
+
+
+@lru_cache(maxsize=1)
+def chemins_images() -> dict:
+    """{nom d'image : chemin du fichier}, calculé une seule fois."""
+
+    #rglob cherche dans tous les sous-dossiers de donnees/NEU/
+    return {p.stem: p for p in (donnees.tp.DONNEES / "NEU").rglob("*.jpg")}
+
+
+def lire_image(image: str) -> np.ndarray:
+    """Image NEU-DET en niveaux de gris : tableau (hauteur, largeur) d'entiers de 0 (noir) à 255 (blanc)."""
+
+    #convert("L") : niveaux de gris, une seule valeur par pixel
+    return np.asarray(Image.open(chemins_images()[image]).convert("L"))
+
+
+def empreintes(image: np.ndarray, boites: np.ndarray) -> np.ndarray:
+    """Empreinte de chaque boîte (x1, y1, x2, y2) d'une image : tableau (n_boites, longueur de l'empreinte).
+
+    L'empreinte met bout à bout :
+    - le HOG du morceau ramené à TAILLE_HOG x TAILLE_HOG : dans quelles directions vont les contours ;
+    - un histogramme LBP par échelle, calculé sur le morceau à sa taille réelle : quels motifs de texture il contient ;
+    - la luminosité moyenne et le contraste du morceau ;
+    - la largeur et la hauteur du morceau (en logarithme), car le redimensionnement du HOG les fait disparaître.
+    """
+
+    #le LBP est calculé une seule fois sur toute l'image, puis découpé pour chaque boîte : bien plus rapide
+    #method="uniform" regroupe les motifs rares : P + 2 valeurs possibles par pixel
+    cartes_lbp = [(local_binary_pattern(image, p, r, method="uniform").astype(int), p + 2) for p, r in ECHELLES_LBP]
+    hauteur, largeur = image.shape
+    sortie = []
+    for x1, y1, x2, y2 in np.asarray(boites, dtype=float).round().astype(int):
+
+        #on reste dans l'image et on garde au moins 2 pixels dans chaque sens
+        x1, y1 = max(x1, 0), max(y1, 0)
+        x2, y2 = min(max(x2, x1 + 2), largeur), min(max(y2, y1 + 2), hauteur)
+        morceau = image[y1:y2, x1:x2]
+
+        #HOG : 9 directions, cellules de 16 x 16 pixels, normalisées par blocs de 2 x 2 cellules
+        carre = cv2.resize(morceau, (TAILLE_HOG, TAILLE_HOG), interpolation=cv2.INTER_AREA)
+        partie_hog = hog(carre, orientations=9, pixels_per_cell=(16, 16), cells_per_block=(2, 2))
+
+        #LBP : proportion de chaque motif dans le morceau (la somme vaut 1, quelle que soit la taille du morceau)
+        parties_lbp = [np.bincount(carte[y1:y2, x1:x2].ravel(), minlength=n) / morceau.size for carte, n in cartes_lbp]
+
+        #luminosité moyenne et contraste, ramenés entre 0 et 1
+        intensite = [morceau.mean() / 255, morceau.std() / 255]
+
+        #taille du morceau en logarithme, comme pour les formes de l'étape 2
+        taille = [np.log(x2 - x1), np.log(y2 - y1)]
+        sortie.append(np.concatenate([partie_hog, *parties_lbp, intensite, taille]))
+    return np.array(sortie, dtype=np.float32)
 
 
 def lancer(entrainer: bool) -> dict:
