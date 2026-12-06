@@ -31,6 +31,15 @@ from skimage.feature import hog, local_binary_pattern
 #regroupement k-means, pour trouver les formes typiques des boîtes
 from sklearn.cluster import KMeans
 
+#enchaîne plusieurs traitements en un seul modèle (mise à l'échelle puis SVM)
+from sklearn.pipeline import make_pipeline
+
+#met chaque nombre de l'empreinte à la même échelle (moyenne 0, écart-type 1)
+from sklearn.preprocessing import StandardScaler
+
+#SVM linéaire : le classifieur de la référence
+from sklearn.svm import LinearSVC
+
 #réglages communs (graine)
 import config
 
@@ -356,6 +365,41 @@ def exemples(boites: pd.DataFrame, partie: str, formes: np.ndarray) -> tuple:
         X.append(empreintes(image, choisies))
         y += etiquettes
     return np.vstack(X), np.array(y)
+
+
+#Étape 5 : le SVM
+
+#force du SVM : un petit C donne une règle plus simple, qui colle moins aux exemples d'entraînement
+C_SVM = 0.01
+
+
+def entrainer_svm(X: np.ndarray, y: np.ndarray, C: float = C_SVM):
+    """SVM linéaire entraîné sur les empreintes X et leurs étiquettes y (6 types de défaut + FOND).
+
+    La mise à l'échelle fait partie du modèle : ses moyennes et écarts-types sont appris sur l'entraînement
+    seulement, puis appliqués tels quels à la validation et au test.
+    """
+
+    #un SVM « un contre tous » par étiquette : chacun apprend à séparer son étiquette de toutes les autres
+    #max_iter : assez d'itérations pour que l'apprentissage aille au bout
+    modele = make_pipeline(StandardScaler(), LinearSVC(C=C, max_iter=5000, random_state=config.GRAINE))
+    return modele.fit(X, y)
+
+
+def scores_svm(modele, X: np.ndarray) -> tuple:
+    """Pour chaque empreinte : (étiquette prédite, score de chaque type de défaut).
+
+    Renvoie (etiquettes (n,), scores (n, 6)) : les colonnes de scores suivent l'ordre des types de défaut du
+    modèle, sans le fond. Plus un score est grand, plus le SVM est sûr que la fenêtre contient ce défaut.
+    """
+
+    #decision_function : la distance de chaque empreinte à la frontière de chaque SVM « un contre tous »
+    tous = modele.decision_function(X)
+    etiquettes = modele.classes_[tous.argmax(axis=1)]
+
+    #on garde les colonnes des défauts : le fond n'a pas besoin de score, ce n'est pas une boîte à signaler
+    garder = modele.classes_ != FOND
+    return etiquettes, tous[:, garder]
 
 
 def lancer(entrainer: bool) -> dict:
