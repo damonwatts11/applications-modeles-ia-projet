@@ -26,7 +26,7 @@ import config
 import donnees
 
 
-#--- Étape 1 : les boîtes annotées ---
+#Étape 1 : les boîtes annotées
 
 def boites_neu() -> pd.DataFrame:
     """Une ligne par boîte annotée de NEU-DET, avec la partie (train, val, test) du découpage commun.
@@ -93,7 +93,7 @@ def decrire_boites(boites: pd.DataFrame) -> pd.DataFrame:
     return resume
 
 
-#--- Étape 2 : les formes des fenêtres glissantes (référence sans deep learning) ---
+#Étape 2 : les formes des fenêtres glissantes (référence sans deep learning)
 
 def tailles_boites(boites: pd.DataFrame) -> np.ndarray:
     """Tableau (n, 2) des largeurs et hauteurs des boîtes, en pixels."""
