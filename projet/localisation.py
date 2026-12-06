@@ -6,8 +6,11 @@ type, un seuil de confiance issu des coûts de config.py, et une seule mesure su
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+from sklearn.cluster import KMeans
 
+import config
 import donnees
 
 
@@ -60,6 +63,44 @@ def decrire_boites(boites: pd.DataFrame) -> pd.DataFrame:
         "allongement_median": b.groupby("classe").allongement.median().round(2),
     })
     return resume
+
+
+# --- Étape 2 : les formes des fenêtres glissantes (référence sans deep learning) ----------------------
+
+def tailles_boites(boites: pd.DataFrame) -> np.ndarray:
+    """Tableau (n, 2) des largeurs et hauteurs des boîtes, en pixels."""
+    return np.c_[boites.x2 - boites.x1, boites.y2 - boites.y1]
+
+
+def formes_fenetres(boites_train: pd.DataFrame, n_formes: int) -> np.ndarray:
+    """Les n_formes formes (largeur, hauteur) typiques des boîtes d'entraînement, trouvées par k-means.
+
+    Le k-means travaille sur le logarithme des tailles : un écart de 10 pixels compte beaucoup pour une boîte de
+    20 pixels et peu pour une boîte de 150 pixels, comme pour l'œil. Les formes sont triées de la plus petite à la
+    plus grande.
+    """
+    kmeans = KMeans(n_clusters=n_formes, n_init=10, random_state=config.GRAINE)
+    kmeans.fit(np.log(tailles_boites(boites_train)))
+    formes = np.exp(kmeans.cluster_centers_).round().astype(int)
+    return formes[np.argsort(formes.prod(axis=1))]
+
+
+def iou_formes(tailles: np.ndarray, formes: np.ndarray) -> np.ndarray:
+    """IoU entre chaque boîte et chaque forme, les deux étant centrées au même endroit : tableau (n_boites, n_formes).
+
+    Mesure seulement si la forme convient (taille et allongement), pas si elle est bien placée.
+    """
+    inter = (np.minimum(tailles[:, None, 0], formes[None, :, 0])
+             * np.minimum(tailles[:, None, 1], formes[None, :, 1]))
+    union = tailles.prod(axis=1)[:, None] + formes.prod(axis=1)[None, :] - inter
+    return inter / union
+
+
+def couverture_formes(boites: pd.DataFrame, formes: np.ndarray) -> dict:
+    """Dans quelle mesure les formes couvrent les boîtes : pour chaque boîte, on garde la forme qui lui va le mieux."""
+    meilleure = iou_formes(tailles_boites(boites), formes).max(axis=1)
+    return {"iou_moyenne": round(float(meilleure.mean()), 3),
+            "boites_bien_couvertes_%": round(float((meilleure >= 0.5).mean() * 100), 1)}
 
 
 def lancer(entrainer: bool) -> dict:
