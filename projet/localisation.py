@@ -224,6 +224,140 @@ def empreintes(image: np.ndarray, boites: np.ndarray) -> np.ndarray:
     return np.array(sortie, dtype=np.float32)
 
 
+#Étape 4 : les exemples d'entraînement (défauts et fond)
+
+#une fenêtre avance d'un quart de sa largeur (ou de sa hauteur) à chaque pas
+PAS_RELATIF = 0.25
+
+#IoU minimale avec une vraie boîte pour qu'une fenêtre serve d'exemple de ce défaut
+SEUIL_DEFAUT = 0.5
+
+#part maximale de la fenêtre couverte par les vraies boîtes pour qu'elle serve d'exemple de fond (tôle saine)
+#(pas l'IoU : une petite fenêtre posée au milieu d'un grand défaut a une IoU faible, mais ce n'est pas du fond)
+COUVERTURE_MAX_FOND = 0.1
+
+#nombre de fenêtres de fond tirées au hasard dans chaque image
+N_FOND_PAR_IMAGE = 20
+
+#nombre maximal de fenêtres gardées autour de chaque vraie boîte, en plus de la boîte elle-même
+N_DEFAUT_PAR_BOITE = 10
+
+#étiquette des fenêtres sans défaut
+FOND = "fond"
+
+
+def fenetres(formes: np.ndarray, largeur: int = 200, hauteur: int = 200, pas_relatif: float = PAS_RELATIF) -> np.ndarray:
+    """Toutes les positions de chaque forme sur une image : tableau (n_fenetres, 4) de boîtes (x1, y1, x2, y2)."""
+    liste = []
+    for w, h in formes:
+
+        #une forme plus grande que l'image est ramenée à la taille de l'image
+        w, h = min(w, largeur), min(h, hauteur)
+
+        #le pas dépend de la forme : petit pour les petites fenêtres, grand pour les grandes
+        pas_x, pas_y = max(1, round(w * pas_relatif)), max(1, round(h * pas_relatif))
+        xs = np.arange(0, largeur - w + 1, pas_x)
+        ys = np.arange(0, hauteur - h + 1, pas_y)
+
+        #on ajoute la dernière position, collée au bord droit ou bas, pour couvrir toute l'image
+        xs = np.unique(np.append(xs, largeur - w))
+        ys = np.unique(np.append(ys, hauteur - h))
+
+        #toutes les combinaisons (x, y) : une fenêtre par position
+        gx, gy = np.meshgrid(xs, ys)
+        liste.append(np.c_[gx.ravel(), gy.ravel(), gx.ravel() + w, gy.ravel() + h])
+    return np.vstack(liste).astype(float)
+
+
+def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """IoU entre chaque boîte de a (n, 4) et chaque boîte de b (m, 4), à leur vraie place : tableau (n, m)."""
+
+    #coins du rectangle commun : le plus à droite des bords gauches, le plus à gauche des bords droits, etc.
+    x1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    y1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    x2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    y2 = np.minimum(a[:, None, 3], b[None, :, 3])
+
+    #si les boîtes ne se touchent pas, la largeur ou la hauteur commune est négative : on la ramène à 0
+    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+    aire_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    aire_b = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return inter / (aire_a[:, None] + aire_b[None, :] - inter)
+
+
+def part_couverte(boites: np.ndarray, vraies: np.ndarray, largeur: int, hauteur: int) -> np.ndarray:
+    """Part (de 0 à 1) de la surface de chaque boîte qui se trouve dans au moins une vraie boîte."""
+
+    #masque de l'image : 1 sur les pixels qui sont dans une vraie boîte, 0 ailleurs
+    masque = np.zeros((hauteur, largeur))
+    for x1, y1, x2, y2 in np.asarray(vraies).round().astype(int):
+        masque[y1:y2, x1:x2] = 1
+
+    #image intégrale : chaque case contient la somme du masque au-dessus et à gauche d'elle
+    #(une ligne et une colonne de zéros en plus, pour que la formule marche aussi au bord)
+    integrale = np.pad(masque.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
+
+    #somme du masque dans chaque boîte en 4 lectures, quelle que soit sa taille
+    x1, y1, x2, y2 = np.asarray(boites).round().astype(int).T
+    somme = integrale[y2, x2] - integrale[y1, x2] - integrale[y2, x1] + integrale[y1, x1]
+    return somme / ((x2 - x1) * (y2 - y1))
+
+
+def choisir_exemples(vraies: np.ndarray, classes: list, candidates: np.ndarray, largeur: int, hauteur: int,
+                     rng) -> tuple:
+    """Choisit, dans une image, les fenêtres d'exemple et leur étiquette.
+
+    - Défaut : chaque vraie boîte, plus au plus N_DEFAUT_PAR_BOITE fenêtres qui la recouvrent avec une IoU d'au
+      moins SEUIL_DEFAUT (et dont c'est la vraie boîte la plus proche), avec le type de cette boîte.
+    - Fond : au plus N_FOND_PAR_IMAGE fenêtres dont au plus COUVERTURE_MAX_FOND de la surface est dans une vraie boîte.
+    - Les autres fenêtres sont ambiguës (à cheval sur un défaut) : elles ne servent pas d'exemple.
+    Renvoie (boîtes choisies (n, 4), étiquettes).
+    """
+
+    #recouvrement de chaque fenêtre avec chaque vraie boîte, puis la vraie boîte la plus proche de chaque fenêtre
+    recouvrement = iou(candidates, vraies)
+    plus_proche = recouvrement.argmax(axis=1)
+    meilleure = recouvrement.max(axis=1)
+    choisies, etiquettes = [], []
+    for j, classe in enumerate(classes):
+
+        #les fenêtres bien placées sur cette boîte, dans un ordre tiré au hasard, puis les N premières
+        proches = np.flatnonzero((plus_proche == j) & (meilleure >= SEUIL_DEFAUT))
+        proches = rng.permutation(proches)[:N_DEFAUT_PAR_BOITE]
+        choisies += [vraies[j], *candidates[proches]]
+        etiquettes += [classe] * (1 + len(proches))
+
+    #fond : des fenêtres presque entièrement hors des vraies boîtes, tirées au hasard
+    #(une image entièrement couverte de défauts n'en donne aucune)
+    fond = np.flatnonzero(part_couverte(candidates, vraies, largeur, hauteur) <= COUVERTURE_MAX_FOND)
+    fond = rng.choice(fond, size=min(N_FOND_PAR_IMAGE, len(fond)), replace=False)
+    choisies += list(candidates[fond])
+    etiquettes += [FOND] * len(fond)
+    return np.array(choisies, dtype=float), etiquettes
+
+
+def exemples(boites: pd.DataFrame, partie: str, formes: np.ndarray) -> tuple:
+    """Empreintes et étiquettes de toutes les fenêtres d'exemple des images d'une partie ("train" pour l'entraînement).
+
+    Renvoie (X, y) : X tableau (n, longueur de l'empreinte), y tableau des étiquettes (un type de défaut ou FOND).
+    """
+
+    #un seul générateur de hasard, avec la graine fixe : les mêmes fenêtres sont tirées à chaque lancement
+    rng = np.random.default_rng(config.GRAINE)
+    X, y = [], []
+
+    #groupby trie les images par nom : l'ordre, donc le tirage, est toujours le même
+    for nom, groupe in boites[boites.partie == partie].groupby("image"):
+        image = lire_image(nom)
+        hauteur, largeur = image.shape
+        candidates = fenetres(formes, largeur, hauteur)
+        choisies, etiquettes = choisir_exemples(groupe[["x1", "y1", "x2", "y2"]].values, list(groupe.classe),
+                                                candidates, largeur, hauteur, rng)
+        X.append(empreintes(image, choisies))
+        y += etiquettes
+    return np.vstack(X), np.array(y)
+
+
 def lancer(entrainer: bool) -> dict:
     """Recharge les poids de projet/modeles/ (ou réentraîne si entrainer) et renvoie les résultats sur le test."""
     print("   pas encore faite")
