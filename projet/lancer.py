@@ -4,15 +4,19 @@
     uv run python projet/lancer.py --entrainer              # refait aussi les entraînements (long)
     uv run python projet/lancer.py --seulement pompes       # une seule partie, pendant la mise au point
 """
+
 #lit les options de la ligne de commande (--entrainer, --seulement)
 import argparse
+
 #écrit les résultats dans un fichier .json
 import json
+
 #mesure la durée de chaque partie
 import time
 
 #réglages communs (dossier des résultats)
 import config
+
 #les quatre parties du projet, un fichier chacune
 import classification
 import defauts_rares
@@ -29,6 +33,7 @@ PARTIES = {
 
 
 def main() -> None:
+
     #les options acceptées par la commande
     parser = argparse.ArgumentParser(description="Pipeline du projet Usine 4.0")
     parser.add_argument("--entrainer", action="store_true", help="refaire les entraînements au lieu de recharger les poids")
@@ -40,11 +45,13 @@ def main() -> None:
     resultats = {}
     debut = time.perf_counter()
     for nom, partie in PARTIES.items():
+
         #avec --seulement, on saute les parties qui ne sont pas demandées
         if args.seulement and nom not in args.seulement:
             continue
         print(f"== {nom}")
         t0 = time.perf_counter()
+
         #chaque partie a la même fonction lancer(), qui renvoie ses résultats sur le test
         resultats[nom] = partie.lancer(entrainer=args.entrainer)
         print(f"   {time.perf_counter() - t0:.0f} s")
@@ -52,6 +59,7 @@ def main() -> None:
     #tous les résultats dans un seul fichier, pour le rapport et pour montrer qu'ils viennent d'une exécution
     fichier = config.SORTIES / "resultats.json"
     fichier.write_text(json.dumps(resultats, indent=2, ensure_ascii=False), encoding="utf-8")
+
     #durée totale mesurée : à reporter dans le README
     print(f"Terminé en {(time.perf_counter() - debut) / 60:.1f} min. Résultats : {fichier}")
 
