@@ -7,8 +7,17 @@ type, un seuil de confiance issu des coûts de config.py, et une seule mesure su
 #lit les fichiers d'annotations .xml
 import xml.etree.ElementTree as ET
 
+#mesure la durée des calculs
+import time
+
 #garde en mémoire le résultat d'une fonction, pour ne pas le recalculer à chaque appel
 from functools import lru_cache
+
+#toutes les combinaisons de plusieurs listes de réglages
+from itertools import product
+
+#sauvegarde et rechargement du modèle retenu
+import joblib
 
 #gère les chemins de fichiers
 from pathlib import Path
@@ -419,8 +428,10 @@ def scores_svm(modele, X: np.ndarray) -> tuple:
 
 #Étape 6 : la détection sur une image entière
 
-#score minimal pour qu'une fenêtre devienne une boîte candidate (0 : le SVM de ce type répond « oui »)
-SCORE_MIN = 0.0
+#score minimal pour qu'une fenêtre devienne une boîte candidate
+#volontairement bas : l'AP se calcule sur toute la liste triée par score, une boîte peu sûre en fin de liste ne la
+#fait jamais baisser ; le vrai seuil de décision (signaler ou non) sera choisi à partir des coûts
+SCORE_MIN = -0.5
 
 #au-delà de cette IoU, deux boîtes du même type sont considérées comme le même défaut : on garde la meilleure
 SEUIL_NMS = 0.4
@@ -505,7 +516,188 @@ def detecter(boites: pd.DataFrame, partie: str, modele, formes: np.ndarray, scor
     return pd.concat(resultats, ignore_index=True)[COLONNES_DETECTIONS]
 
 
+#Étape 7 : la mesure (AP par type et mAP à IoU 0,5)
+
+#IoU minimale entre une détection et une vraie boîte du même type pour que la détection compte comme juste
+SEUIL_IOU_JUSTE = 0.5
+
+#les quatre colonnes des coordonnées d'une boîte
+COORDS = ["x1", "y1", "x2", "y2"]
+
+
+def apparier(detections: pd.DataFrame, vraies: pd.DataFrame, classe: str, seuil: float = SEUIL_IOU_JUSTE) -> tuple:
+    """Pour un type de défaut : (juste ou non pour chaque détection, de la plus sûre à la moins sûre ; nombre de vraies boîtes).
+
+    Une détection est juste si sa meilleure vraie boîte du même type, dans la même image, la recouvre avec une IoU
+    d'au moins seuil et n'a pas déjà été trouvée par une détection plus sûre. Un doublon compte donc comme une erreur.
+    """
+
+    #détections de ce type, de la plus sûre à la moins sûre (kind="stable" : en cas d'égalité, l'ordre ne change pas)
+    d = detections[detections.classe == classe].sort_values("score", ascending=False, kind="stable")
+    v = vraies[vraies.classe == classe]
+
+    #vraies boîtes de chaque image, et pour chacune un drapeau « déjà trouvée »
+    par_image = {nom: g[COORDS].values for nom, g in v.groupby("image")}
+    deja_trouvee = {nom: np.zeros(len(b), dtype=bool) for nom, b in par_image.items()}
+    justes = np.zeros(len(d), dtype=bool)
+    for k, (nom, boite) in enumerate(zip(d.image, d[COORDS].values)):
+
+        #une détection dans une image sans vraie boîte de ce type est forcément fausse
+        if nom not in par_image:
+            continue
+        recouvrement = iou(boite[None, :], par_image[nom])[0]
+        j = recouvrement.argmax()
+        if recouvrement[j] >= seuil and not deja_trouvee[nom][j]:
+            justes[k] = True
+            deja_trouvee[nom][j] = True
+    return justes, len(v)
+
+
+def precision_rappel(justes: np.ndarray, n_vraies: int) -> tuple:
+    """Précision et rappel après chaque détection, en les prenant de la plus sûre à la moins sûre."""
+
+    #nombre de détections justes (vrais positifs) et fausses (faux positifs) cumulé au fil de la liste
+    vrais_positifs = np.cumsum(justes)
+    faux_positifs = np.cumsum(~justes)
+
+    #rappel : part des vraies boîtes trouvées ; précision : part des détections qui sont justes
+    rappel = vrais_positifs / max(n_vraies, 1)
+    precision = vrais_positifs / np.maximum(vrais_positifs + faux_positifs, 1)
+    return precision, rappel
+
+
+def aire_sous_courbe(precision: np.ndarray, rappel: np.ndarray) -> float:
+    """AP : aire sous la courbe précision-rappel (méthode Pascal VOC, tous les points), entre 0 et 1."""
+
+    #on ajoute les deux bouts de la courbe : rappel 0 au début, rappel 1 (précision 0) à la fin
+    r = np.concatenate([[0.0], rappel, [1.0]])
+    p = np.concatenate([[0.0], precision, [0.0]])
+
+    #précision rendue décroissante : à chaque rappel, la meilleure précision atteignable en allant plus loin
+    p = np.flip(np.maximum.accumulate(np.flip(p)))
+
+    #somme des rectangles là où le rappel augmente
+    i = np.flatnonzero(r[1:] != r[:-1])
+    return float(np.sum((r[i + 1] - r[i]) * p[i + 1]))
+
+
+def evaluer(detections: pd.DataFrame, vraies: pd.DataFrame) -> pd.DataFrame:
+    """Tableau type par type : vraies boîtes, détections, détections justes, rappel maximal et AP à IoU 0,5.
+
+    La moyenne de la colonne AP50 est le mAP50. La même fonction sert pour la référence et pour YOLO.
+    """
+    lignes = []
+    for classe in sorted(vraies.classe.unique()):
+        justes, n_vraies = apparier(detections, vraies, classe)
+        precision, rappel = precision_rappel(justes, n_vraies)
+        lignes.append({"classe": classe, "vraies": n_vraies, "detections": len(justes), "justes": int(justes.sum()),
+                       "rappel_max": float(rappel[-1]) if len(rappel) else 0.0,
+                       "AP50": aire_sous_courbe(precision, rappel)})
+    return pd.DataFrame(lignes)
+
+
+#Étape 8 : le réglage de la référence sur la validation
+
+#valeurs essayées pour chaque réglage : toutes les combinaisons sont mesurées sur la validation
+GRILLE = {
+    "n_formes": (6, 8, 10),
+    "C": (0.001, 0.01, 0.1),
+    "seuil_nms": (0.3, 0.4, 0.5),
+    "seuil_inclusion": (0.5, 0.7, 1.0),
+}
+
+
+def regler_reference(boites: pd.DataFrame) -> tuple:
+    """Essaie toutes les combinaisons de GRILLE et garde celle qui a le meilleur mAP50 sur la validation.
+
+    Le test n'est jamais utilisé ici. Renvoie (meilleurs réglages, tableau de tous les essais trié du meilleur au pire).
+    """
+    train = boites[boites.partie == "train"]
+    val = boites[boites.partie == "val"]
+    noms_val = sorted(val.image.unique())
+    essais = []
+    for n_formes in GRILLE["n_formes"]:
+        debut = time.perf_counter()
+        formes = formes_fenetres(train, n_formes)
+
+        #les exemples d'entraînement dépendent des formes : on les refait pour chaque nombre de formes
+        X, y = exemples(boites, "train", formes)
+
+        #fenêtres et empreintes de chaque image de validation : la partie lente, faite une seule fois par nombre de
+        #formes, puis réutilisée pour toutes les valeurs de C et des seuils
+        fenetres_val, empreintes_val = {}, {}
+        for nom in noms_val:
+            image = lire_image(nom)
+            fenetres_val[nom] = fenetres(formes, image.shape[1], image.shape[0])
+            empreintes_val[nom] = empreintes(image, fenetres_val[nom])
+        for C in GRILLE["C"]:
+            modele = entrainer_svm(X, y, C)
+            types = modele.classes_[modele.classes_ != FOND]
+            scores_val = {nom: scores_svm(modele, empreintes_val[nom])[1] for nom in noms_val}
+            for seuil_nms, seuil_inclusion in product(GRILLE["seuil_nms"], GRILLE["seuil_inclusion"]):
+                detections = pd.concat([boites_finales(fenetres_val[nom], scores_val[nom], types, SCORE_MIN, seuil_nms,
+                                                       seuil_inclusion).assign(image=nom) for nom in noms_val],
+                                       ignore_index=True)
+                tableau = evaluer(detections, val)
+                essais.append({"n_formes": n_formes, "C": C, "seuil_nms": seuil_nms, "seuil_inclusion": seuil_inclusion,
+                               "mAP50": tableau.AP50.mean(), "boites_par_image": len(detections) / len(noms_val),
+                               **{f"AP50_{c}": ap for c, ap in zip(tableau.classe, tableau.AP50)}})
+        print(f"   réglage : {n_formes} formes essayées en {time.perf_counter() - debut:.0f} s")
+    essais = pd.DataFrame(essais).sort_values("mAP50", ascending=False, ignore_index=True)
+
+    #la meilleure ligne, avec des types Python simples (int, float) pour pouvoir l'écrire en JSON
+    meilleure = essais.iloc[0]
+    reglages = {"n_formes": int(meilleure.n_formes), "C": float(meilleure.C),
+                "seuil_nms": float(meilleure.seuil_nms), "seuil_inclusion": float(meilleure.seuil_inclusion)}
+    return reglages, essais
+
+
+#Étape 9 : la sauvegarde du modèle retenu et la commande du pipeline
+
+#modèle retenu : versionné, pour que le pipeline reparte de là sans réentraîner
+FICHIER_REFERENCE = config.MODELES / "localisation_reference.joblib"
+
+#tous les essais du réglage sur la validation : versionné, il sert au rapport
+FICHIER_REGLAGE = config.MODELES / "localisation_reglage_reference.csv"
+
+
+def entrainer_reference(boites: pd.DataFrame) -> dict:
+    """Règle la référence sur la validation, l'entraîne avec les meilleurs réglages et la sauvegarde."""
+    reglages, essais = regler_reference(boites)
+
+    #le modèle final : les meilleurs réglages, entraîné sur l'entraînement seulement
+    formes = formes_fenetres(boites[boites.partie == "train"], reglages["n_formes"])
+    X, y = exemples(boites, "train", formes)
+    reference = {"modele": entrainer_svm(X, y, reglages["C"]), "formes": formes, "reglages": reglages}
+
+    #sauvegarde du modèle et du tableau des essais dans projet/modeles/
+    config.MODELES.mkdir(exist_ok=True)
+    joblib.dump(reference, FICHIER_REFERENCE)
+    essais.to_csv(FICHIER_REGLAGE, index=False)
+    return reference
+
+
 def lancer(entrainer: bool) -> dict:
-    """Recharge les poids de projet/modeles/ (ou réentraîne si entrainer) et renvoie les résultats sur le test."""
-    print("   pas encore faite")
-    return {}
+    """Recharge la référence de projet/modeles/ (ou la règle et la réentraîne si entrainer) et renvoie ses résultats.
+
+    Pour l'instant, seulement sur la validation : le test ne sera mesuré qu'une fois, à la fin, quand la référence et
+    YOLO auront été comparés et le seuil de décision choisi.
+    """
+    boites = boites_neu()
+    if entrainer or not FICHIER_REFERENCE.exists():
+        print("   réglage et entraînement de la référence (plusieurs minutes)")
+        reference = entrainer_reference(boites)
+    else:
+        reference = joblib.load(FICHIER_REFERENCE)
+    reglages = reference["reglages"]
+
+    #détections de la référence sur la validation, avec ses réglages retenus, puis la mesure
+    detections = detecter(boites, "val", reference["modele"], reference["formes"], SCORE_MIN, reglages["seuil_nms"],
+                          reglages["seuil_inclusion"])
+    tableau = evaluer(detections, boites[boites.partie == "val"])
+    print(f"   référence, validation : mAP50 = {tableau.AP50.mean():.3f}")
+
+    #résultats sous forme de types Python simples, pour le fichier sorties/resultats.json
+    return {"reference": {"reglages": reglages,
+                          "validation": {"mAP50": round(float(tableau.AP50.mean()), 4),
+                                         "AP50_par_type": {c: round(float(a), 4) for c, a in zip(tableau.classe, tableau.AP50)}}}}
