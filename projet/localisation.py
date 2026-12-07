@@ -278,8 +278,13 @@ def fenetres(formes: np.ndarray, largeur: int = 200, hauteur: int = 200, pas_rel
     return np.vstack(liste).astype(float)
 
 
-def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """IoU entre chaque boîte de a (n, 4) et chaque boîte de b (m, 4), à leur vraie place : tableau (n, m)."""
+def aire(boites: np.ndarray) -> np.ndarray:
+    """Surface de chaque boîte (x1, y1, x2, y2), en pixels."""
+    return (boites[:, 2] - boites[:, 0]) * (boites[:, 3] - boites[:, 1])
+
+
+def intersection(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Surface commune entre chaque boîte de a (n, 4) et chaque boîte de b (m, 4) : tableau (n, m)."""
 
     #coins du rectangle commun : le plus à droite des bords gauches, le plus à gauche des bords droits, etc.
     x1 = np.maximum(a[:, None, 0], b[None, :, 0])
@@ -288,10 +293,20 @@ def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     y2 = np.minimum(a[:, None, 3], b[None, :, 3])
 
     #si les boîtes ne se touchent pas, la largeur ou la hauteur commune est négative : on la ramène à 0
-    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
-    aire_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
-    aire_b = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
-    return inter / (aire_a[:, None] + aire_b[None, :] - inter)
+    return np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+
+
+def iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """IoU entre chaque boîte de a (n, 4) et chaque boîte de b (m, 4), à leur vraie place : tableau (n, m)."""
+    inter = intersection(a, b)
+
+    #surface commune / surface couverte par l'une ou l'autre
+    return inter / (aire(a)[:, None] + aire(b)[None, :] - inter)
+
+
+def part_dans(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Part de chaque boîte de a qui se trouve à l'intérieur de chaque boîte de b : tableau (n, m), de 0 à 1."""
+    return intersection(a, b) / aire(a)[:, None]
 
 
 def part_couverte(boites: np.ndarray, vraies: np.ndarray, largeur: int, hauteur: int) -> np.ndarray:
@@ -400,6 +415,94 @@ def scores_svm(modele, X: np.ndarray) -> tuple:
     #on garde les colonnes des défauts : le fond n'a pas besoin de score, ce n'est pas une boîte à signaler
     garder = modele.classes_ != FOND
     return etiquettes, tous[:, garder]
+
+
+#Étape 6 : la détection sur une image entière
+
+#score minimal pour qu'une fenêtre devienne une boîte candidate (0 : le SVM de ce type répond « oui »)
+SCORE_MIN = 0.0
+
+#au-delà de cette IoU, deux boîtes du même type sont considérées comme le même défaut : on garde la meilleure
+SEUIL_NMS = 0.4
+
+#une boîte dont plus de cette part de la surface est dans une boîte meilleure du même type est aussi supprimée
+#(une petite fenêtre au milieu d'une grande détection a une IoU faible avec elle, mais c'est le même défaut)
+SEUIL_INCLUSION = 0.7
+
+#colonnes du tableau des détections
+COLONNES_DETECTIONS = ["image", "classe", "score", "x1", "y1", "x2", "y2"]
+
+
+def nms(boites: np.ndarray, scores: np.ndarray, seuil: float = SEUIL_NMS,
+        seuil_inclusion: float = SEUIL_INCLUSION) -> np.ndarray:
+    """Suppression des non-maxima : indices des boîtes gardées, de la plus sûre à la moins sûre.
+
+    On garde la boîte au meilleur score, on supprime celles qui la recouvrent à plus de seuil (IoU) ou dont plus de
+    seuil_inclusion de la surface est à l'intérieur d'elle, et on recommence avec la meilleure des boîtes restantes.
+    """
+
+    #indices des boîtes, du meilleur score au moins bon
+    restantes = np.argsort(-scores)
+    gardees = []
+    while len(restantes):
+        meilleure = restantes[0]
+        gardees.append(meilleure)
+        autres = boites[restantes[1:]]
+
+        #recouvrement de la meilleure avec toutes les autres
+        recouvrement = iou(boites[[meilleure]], autres)[0]
+
+        #part de chaque autre boîte qui se trouve à l'intérieur de la meilleure
+        dedans = part_dans(autres, boites[[meilleure]])[:, 0]
+
+        #on ne garde que les boîtes qui touchent peu la meilleure et ne sont pas presque entièrement dedans
+        restantes = restantes[1:][(recouvrement <= seuil) & (dedans <= seuil_inclusion)]
+    return np.array(gardees, dtype=int)
+
+
+def scores_image(image: np.ndarray, modele, formes: np.ndarray) -> tuple:
+    """Fait glisser toutes les fenêtres sur l'image et renvoie (fenêtres (n, 4), scores des 6 types (n, 6)).
+
+    C'est la partie lente (les empreintes) : elle ne dépend ni de SCORE_MIN ni de SEUIL_NMS, ce qui permet de
+    régler ces deux seuils sans la refaire.
+    """
+    hauteur, largeur = image.shape
+    candidates = fenetres(formes, largeur, hauteur)
+    _, scores = scores_svm(modele, empreintes(image, candidates))
+    return candidates, scores
+
+
+def boites_finales(candidates: np.ndarray, scores: np.ndarray, types: np.ndarray, score_min: float = SCORE_MIN,
+                   seuil_nms: float = SEUIL_NMS, seuil_inclusion: float = SEUIL_INCLUSION) -> pd.DataFrame:
+    """Transforme les scores des fenêtres en boîtes détectées : un type par fenêtre, un seuil, puis la NMS par type."""
+
+    #chaque fenêtre prend le type de défaut au meilleur score, et ce score devient sa confiance
+    meilleur_type = scores.argmax(axis=1)
+    confiance = scores.max(axis=1)
+    lignes = []
+    for k, classe in enumerate(types):
+
+        #les fenêtres de ce type assez sûres, puis la NMS entre elles seulement
+        #(deux défauts de types différents peuvent se chevaucher, ils ne s'effacent pas l'un l'autre)
+        indices = np.flatnonzero((meilleur_type == k) & (confiance > score_min))
+        for i in indices[nms(candidates[indices], confiance[indices], seuil_nms, seuil_inclusion)]:
+            x1, y1, x2, y2 = candidates[i]
+            lignes.append({"classe": classe, "score": float(confiance[i]), "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+    return pd.DataFrame(lignes, columns=COLONNES_DETECTIONS[1:])
+
+
+def detecter(boites: pd.DataFrame, partie: str, modele, formes: np.ndarray, score_min: float = SCORE_MIN,
+             seuil_nms: float = SEUIL_NMS, seuil_inclusion: float = SEUIL_INCLUSION) -> pd.DataFrame:
+    """Détections de la référence sur toutes les images d'une partie : une ligne par boîte détectée."""
+
+    #les types de défaut, dans l'ordre des colonnes de scores_svm
+    types = modele.classes_[modele.classes_ != FOND]
+    resultats = []
+    for nom in sorted(boites[boites.partie == partie].image.unique()):
+        candidates, scores = scores_image(lire_image(nom), modele, formes)
+        detections = boites_finales(candidates, scores, types, score_min, seuil_nms, seuil_inclusion)
+        resultats.append(detections.assign(image=nom))
+    return pd.concat(resultats, ignore_index=True)[COLONNES_DETECTIONS]
 
 
 def lancer(entrainer: bool) -> dict:
